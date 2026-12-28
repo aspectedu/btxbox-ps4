@@ -8,9 +8,13 @@ USB Bluetooth adapter plugged into the console. No PC or phone needed while you 
 | Feature | State |
 |---|---|
 | Pairing, auto-reconnect, buttons, sticks, analog triggers | Tested |
-| Rumble and web button tester | Tested |
-| Rumble strength slider | New in v0.2.0 |
-| Rest mode and auto-start | Not tested |
+| Turning the controller off and on again (game pauses) | Tested, fixed in v0.3.0 |
+| Simulated motion: tilt and shake | Tested in inFAMOUS Second Son |
+| Pointer speed slider, latest web page | New in v0.3.0, not tested on console |
+| Touchpad touch and swipe | New in v0.3.0, not tested |
+| Controller battery level | Tested |
+| Rumble | Worked in early tests, not reliable |
+| Rest mode | Not tested |
 
 Tested only on **firmware 14.02** with a **CSR8510 A10** adapter (`0a12:0001`).
 Other adapters may or may not work; many Realtek and Broadcom ones need a firmware
@@ -41,8 +45,26 @@ After that, just turn the controller on.
 | LB, RB, LT, RT | L1, R1, L2, R2 |
 | Xbox | PS |
 | Menu | Options |
-| View | Touchpad click |
-| Share | Share |
+| View | Touchpad touch and click (hold and move right stick to swipe) |
+| Share (tap) | Share |
+| Share (hold) | Motion controls on / off |
+
+## Motion controls
+
+The Xbox controller has no gyro, so motion is simulated. Hold **Share** until the
+notice appears, then:
+
+| Control | Effect |
+|---|---|
+| Left stick | Tilt the controller |
+| Right stick | Aim / move the pointer |
+| RB | Shake |
+
+Hold **Share** again to turn it off. The pointer speed, the rumble strength and
+the language of the PS4 notices (English / Spanish) are set on the web page.
+
+Only Xbox Series X|S has been tested. Controllers that use Bluetooth Classic
+(DualShock, DualSense, Switch Pro) are not supported.
 
 ## Notes
 

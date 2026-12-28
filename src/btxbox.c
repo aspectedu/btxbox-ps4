@@ -7,7 +7,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,7 @@
 #include <ps4/kernel.h>
 
 #include "btstack.h"
+#include "hci_dump.h"
 #include "btstack_run_loop_posix.h"
 #include "btstack_tlv_posix.h"
 #include "ble/le_device_db_tlv.h"
@@ -77,6 +80,26 @@ void c4fLog(const char *fmt, ...)
     line[strcspn(line, "\n")] = 0;
     say("%s", line);
 }
+
+/* ---------- idioma de la consola ---------- */
+static int g_spanish;
+
+static void detectLanguage(void)
+{
+    int (*getInt)(int, int32_t *);
+    int32_t lang = -1;
+    void *lib = dlopen("/system/common/lib/libSceSystemService.sprx", 2 | 0x100);
+    if (lib) {
+        *(void **)&getInt = dlsym(lib, "sceSystemServiceParamGetInt");
+        /* parametro 1 = idioma; 3 = espanol, 20 = espanol de Latinoamerica */
+        if (getInt && getInt(1, &lang) == 0) g_spanish = lang == 3 || lang == 20;
+    }
+    say("system language %d", lang);
+}
+
+static int g_langChoice;    /* avisos: 0 segun la consola, 1 espanol, 2 ingles */
+#define TAG_LANG 0x58424f4cu
+#define TR(es, en) ((g_langChoice == 1 || (g_langChoice == 0 && g_spanish)) ? (es) : (en))
 
 /* ---------- mando virtual de la PS4 ---------- */
 static C4fVirtualPad g_pad;
@@ -147,10 +170,172 @@ static void padCreate(void)
     g_padState = "created";
 }
 
+/* ---------- movimiento simulado ----------
+ * El mando Xbox no tiene giroscopio. Mantener Compartir activa o desactiva el
+ * modo: stick izquierdo inclina, derecho apunta y RB agita. Un toque corto
+ * sigue siendo Share.
+ * Ejes como en el DualShock 4: x derecha, y arriba, z hacia el jugador. */
+#define HOLD_MS 600
+static int g_shareDown, g_shareUsed, g_motion;
+static int g_aimSpeed = 100;    /* % de la velocidad del puntero; se ajusta en la web */
+#define TAG_AIM 0x58424f41u
+static uint64_t g_shareSince, g_shareTapUntil, g_motionAt;
+static float g_roll, g_pitch;
+
+/* giro total: apuntar (vertical), cabecear y ladear; q = {x, y, z, w} */
+static void motionQuat(float yaw, float pitch, float roll, float q[4])
+{
+    float sy = sinf(yaw / 2), cy = cosf(yaw / 2);
+    float sp = sinf(pitch / 2), cp = cosf(pitch / 2);
+    float sr = sinf(roll / 2), cr = cosf(roll / 2);
+    q[0] = cy * sp * cr + sy * cp * sr;
+    q[1] = sy * cp * cr - cy * sp * sr;
+    q[2] = cy * cp * sr - sy * sp * cr;
+    q[3] = cy * cp * cr + sy * sp * sr;
+}
+
+static float stick(uint8_t v)
+{
+    float f = (v - 128) / 127.0f;
+    return fabsf(f) > 0.12f ? f : 0;
+}
+
+static float limit(float v, float max)
+{
+    return v > max ? max : v < -max ? -max : v;
+}
+
+static void applyMotion(ScePadData *d)
+{
+    static float aimYaw, aimPitch, prev[4] = { 0, 0, 0, 1 };
+    uint64_t now = nowMs();
+    float dt = g_motionAt ? (now - g_motionAt) / 1000.0f : 0.016f;
+    if (dt < 0.004f) dt = 0.004f;
+    if (dt > 0.1f) dt = 0.1f;
+    g_motionAt = now;
+
+    if (g_shareDown && !g_shareUsed && now - g_shareSince >= HOLD_MS) {
+        g_shareUsed = 1;
+        g_motion = !g_motion;
+        notify(g_motion ? TR("Movimiento activado", "Motion controls on")
+                        : TR("Movimiento desactivado", "Motion controls off"));
+    }
+    if (now < g_shareTapUntil) d->buttons |= 0x0001;
+
+    float roll = 0, pitch = 0;
+    if (g_motion) {
+        roll = -stick(d->lx) * 1.5708f;
+        pitch = stick(d->ly) * 1.5708f;
+        /* stick derecho: mueve el puntero y se queda donde lo dejes */
+        /* curva al cuadrado: fino cerca del centro, 0,6 rad/s a fondo al 100 % */
+        float ax = stick(d->rx), ay = stick(d->ry);
+        aimYaw = limit(aimYaw - ax * fabsf(ax) * 0.006f * g_aimSpeed * dt, 1.4f);
+        aimPitch = limit(aimPitch - ay * fabsf(ay) * 0.006f * g_aimSpeed * dt, 1.2f);
+    } else {
+        aimYaw *= 0.65f;
+        aimPitch *= 0.65f;
+    }
+    /* suavizado: un mando real no salta de golpe */
+    g_roll += (roll - g_roll) * 0.35f;
+    g_pitch += (pitch - g_pitch) * 0.35f;
+
+    float q[4];
+    motionQuat(aimYaw, g_pitch + aimPitch, g_roll, q);
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    memcpy(d->quat, q, sizeof(q));
+    /* la gravedad vista desde el mando */
+    d->accel[0] = 2 * (x * y + w * z);
+    d->accel[1] = 1 - 2 * (x * x + z * z);
+    d->accel[2] = 2 * (y * z - w * x);
+    /* velocidad de giro, medida desde el mando: conj(anterior) * actual */
+    float px = prev[0], py = prev[1], pz = prev[2], pw = prev[3];
+    float dw = pw * w + px * x + py * y + pz * z;
+    float k = (dw < 0 ? -2.0f : 2.0f) / dt;
+    d->gyro[0] = k * (pw * x - px * w - py * z + pz * y);
+    d->gyro[1] = k * (pw * y - py * w - pz * x + px * z);
+    d->gyro[2] = k * (pw * z - pz * w - px * y + py * x);
+    memcpy(prev, q, sizeof(q));
+
+    if (!g_motion) return;
+    d->lx = d->ly = d->rx = d->ry = 128;    /* los sticks estan moviendo el mando */
+    if (d->buttons & 0x0800) {
+        float wave = sinf((now % 125) / 125.0f * 6.2832f);    /* 8 veces/s */
+        d->buttons &= ~0x0800u;
+        d->accel[0] += 2.5f * wave;
+        d->accel[1] += 2.5f * wave;
+        d->gyro[0] += 8.0f * wave;
+        d->gyro[2] += 8.0f * wave;
+    }
+}
+
+static void motionShare(int down)
+{
+    if (down && !g_shareDown) {
+        g_shareSince = nowMs();
+        g_shareUsed = 0;
+    }
+    if (!down && g_shareDown && !g_shareUsed) g_shareTapUntil = nowMs() + 100;
+    g_shareDown = down;
+}
+
+/* ---------- panel tactil ----------
+ * View = dedo en el centro del panel: un toque corto lo toca y lo pulsa.
+ * Con View mantenido, el stick derecho desliza el dedo (sin pulsar). */
+static int g_viewDown, g_viewSwiped;
+static uint64_t g_viewSince, g_viewClickUntil;
+static uint8_t g_fingerId;
+
+static void touchView(int down)
+{
+    if (down && !g_viewDown) {
+        g_viewSince = nowMs();
+        g_viewSwiped = 0;
+        g_fingerId = (g_fingerId + 1) & 127;
+    }
+    if (!down && g_viewDown && !g_viewSwiped && nowMs() - g_viewSince < 300)
+        g_viewClickUntil = nowMs() + 100;
+    g_viewDown = down;
+}
+
+static void applyTouch(ScePadData *d)
+{
+    static float x, y;
+    static uint64_t last;
+    static uint8_t finger;
+    uint64_t now = nowMs();
+    float dt = last ? (now - last) / 1000.0f : 0;
+    if (dt > 0.1f) dt = 0.1f;
+    last = now;
+    d->buttons &= ~0x100000u;
+    int tap = now < g_viewClickUntil;
+    if (!g_viewDown && !tap) return;
+    if (finger != g_fingerId) {
+        finger = g_fingerId;
+        x = 960;
+        y = 470;
+    }
+    if (g_viewDown) {
+        float sx = (d->rx - 128) / 127.0f, sy = (d->ry - 128) / 127.0f;
+        if (fabsf(sx) > 0.25f) { x += sx * 3000 * dt; g_viewSwiped = 1; }
+        if (fabsf(sy) > 0.25f) { y += sy * 1800 * dt; g_viewSwiped = 1; }
+        x = x < 0 ? 0 : x > 1919 ? 1919 : x;
+        y = y < 0 ? 0 : y > 941 ? 941 : y;
+        d->rx = d->ry = 128;    /* el stick esta moviendo el dedo, no la camara */
+    }
+    d->touchData.fingers = 1;
+    d->touchData.touch[0].finger = finger;
+    d->touchData.touch[0].x = (uint16_t)x;
+    d->touchData.touch[0].y = (uint16_t)y;
+    if (tap || (!g_viewSwiped && now - g_viewSince >= 300)) d->buttons |= 0x100000;
+}
+
 static void padSend(void)
 {
     if (!g_padReady) return;
-    int32_t ret = c4fVirtualPadInsert(&g_pad, &g_data);
+    ScePadData out = g_data;
+    applyTouch(&out);
+    applyMotion(&out);
+    int32_t ret = c4fVirtualPadInsert(&g_pad, &out);
     if (ret != 0 && ret != g_insertError) say("InsertData = 0x%08x", (uint32_t)ret);
     g_insertError = ret;
 }
@@ -182,11 +367,76 @@ static void padFromXbox(const uint8_t *r, int n)
     if (y & 0x10) b |= 0x10000;   /* Xbox -> PS */
     if (y & 0x20) b |= 0x0002;    /* L3 */
     if (y & 0x40) b |= 0x0004;    /* R3 */
-    if (r[15] & 0x01) b |= 0x0001; /* Compartir -> Share */
+    touchView(y & 0x04);
+    motionShare(r[15] & 0x01);    /* Compartir: Share o movimiento */
     if (g_data.l2 > 20) b |= 0x0100;
     if (g_data.r2 > 20) b |= 0x0200;
     g_data.buttons = b;
     padSend();
+}
+
+/* ---------- anotar la caida ---------- */
+static const int g_signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP, SIGSYS, SIGPIPE };
+#define N_SIGNALS 8
+static struct sigaction g_oldActions[N_SIGNALS];
+
+/* Rastreo: tras una desconexion se anota lo que hace BTstack paso a paso. */
+static int g_trace, g_alive;
+
+static void dumpReset(void) {}
+
+static void dumpPacket(uint8_t type, uint8_t in, uint8_t *packet, uint16_t len)
+{
+    if (g_trace <= 0) return;
+    g_trace--;
+    say(" pkt type=%d in=%d len=%d: %02x %02x %02x", type, in, len,
+        len > 0 ? packet[0] : 0, len > 1 ? packet[1] : 0, len > 2 ? packet[2] : 0);
+}
+
+static void dumpMessage(int level, const char *format, va_list args)
+{
+    char line[200];
+    (void)level;
+    if (g_trace <= 0) return;
+    g_trace--;
+    vsnprintf(line, sizeof(line), format, args);
+    say(" bt: %s", line);
+}
+
+static const hci_dump_t g_dump = { dumpReset, dumpPacket, dumpMessage };
+
+int main(void);
+
+/* Escribe las direcciones del contexto que caen dentro del programa (como
+ * desplazamiento respecto a main): entre ellas esta la instruccion que fallo. */
+static void crashed(int sig, siginfo_t *info, void *context)
+{
+    const uintptr_t *w = context;
+    uintptr_t base = (uintptr_t)&main;
+    say("CRASH signal %d addr 0x%lx", sig, (unsigned long)(info ? (uintptr_t)info->si_addr : 0));
+    for (int i = 0; w && i < 64; i++)
+        if (w[i] > base - 0x80000 && w[i] < base + 0x80000)
+            say("CRASH ctx[%d] main%+ld", i, (long)(w[i] - base));
+    for (int i = 0; i < N_SIGNALS; i++)
+        sigaction(g_signals[i], &g_oldActions[i], NULL);
+}
+
+static void crashHandlers(int install)
+{
+    struct sigaction a;
+    memset(&a, 0, sizeof(a));
+    a.sa_sigaction = crashed;
+    a.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    for (int i = 0; i < N_SIGNALS; i++) {
+        if (install) sigaction(g_signals[i], &a, &g_oldActions[i]);
+        else sigaction(g_signals[i], &g_oldActions[i], NULL);
+    }
+}
+
+void btxboxAssert(const char *file, int line)
+{
+    const char *name = strrchr(file, '/');
+    say("ASSERT %s:%d", name ? name + 1 : file, line);
 }
 
 /* ---------- USB (libSceUsbd = libusb) ---------- */
@@ -402,7 +652,7 @@ static struct { bd_addr_t addr; bd_addr_type_t type; int valid; } g_saved;
 static const btstack_tlv_t *g_tlv;
 static btstack_tlv_posix_t g_tlvContext;
 static btstack_packet_callback_registration_t g_hciCb, g_smCb;
-static btstack_timer_source_t g_connTimer, g_exitTimer, g_padTimer, g_tickTimer;
+static btstack_timer_source_t g_connTimer, g_exitTimer, g_padTimer, g_tickTimer, g_scanTimer;
 #define TAG_SAVED 0x58424f58u
 
 /* ---------- vibracion ----------
@@ -424,6 +674,11 @@ static uint8_t boost(int game)
     return v > 100 ? 100 : v;
 }
 
+/* BTstack no copia el informe: guarda el puntero y lo envia despues. Por eso el
+ * buffer es estatico y no se toca hasta que llega REPORT_WRITTEN. */
+static uint8_t g_rumbleOut[8];
+static int g_rumbleBusy, g_rumbleStuck, g_rumbleWrites, g_gameLogs;
+
 static void rumbleTick(void)
 {
     uint64_t now = nowMs();
@@ -433,6 +688,10 @@ static void rumbleTick(void)
         C4fPadFeedback fb;
         g_feedbackAt = now;
         if (c4fVirtualPadFeedback(&g_pad, &fb) == 0) {
+            if ((fb.large != g_gameLarge || fb.small != g_gameSmall) && g_gameLogs < 30) {
+                g_gameLogs++;
+                say("game rumble: %d %d", fb.large, fb.small);
+            }
             g_gameLarge = fb.large;
             g_gameSmall = fb.small;
         }
@@ -451,20 +710,40 @@ static void rumbleTick(void)
         if (g_data.r2 > 20) g_rumble[1] = strength;
     }
 
+    if (g_rumbleBusy) {
+        if (now - g_rumbleSentAt > 2000 && !g_rumbleStuck) {
+            g_rumbleStuck = 1;
+            say("rumble: write not confirmed");
+        }
+        return;
+    }
     int on = g_rumble[0] | g_rumble[1] | g_rumble[2] | g_rumble[3];
     int changed = memcmp(g_rumble, g_rumbleSent, 4) != 0;
     if (!changed && !(on && now - g_rumbleSentAt > 1500)) return;
-    if (now - g_rumbleSentAt < 30) return;
+    if (now - g_rumbleSentAt < 50) return;
 
-    uint8_t out[8] = { 0x0f, g_rumble[0], g_rumble[1], g_rumble[2], g_rumble[3], 200, 0, 0 };
-    uint8_t ret = hids_host_send_write_report(g_hids, 3, HID_REPORT_TYPE_OUTPUT, out, sizeof(out));
+    const uint8_t out[8] = { 0x0f, g_rumble[0], g_rumble[1], g_rumble[2], g_rumble[3], 200, 0, 0 };
+    memcpy(g_rumbleOut, out, sizeof(out));
+    g_rumbleBusy = 1;    /* antes de llamar: la confirmacion puede llegar dentro */
+    g_rumbleSentAt = now;
+    uint8_t ret = hids_host_send_write_report(g_hids, 3, HID_REPORT_TYPE_OUTPUT, g_rumbleOut, sizeof(g_rumbleOut));
     if (ret == ERROR_CODE_SUCCESS) {
         memcpy(g_rumbleSent, g_rumble, 4);
-        g_rumbleSentAt = now;
-    } else if (ret != g_rumbleError) {
-        say("rumble: error 0x%02x", ret);
+        if (g_rumbleWrites++ < 30)
+            say("rumble sent: %d %d %d %d", out[1], out[2], out[3], out[4]);
+    } else {
+        g_rumbleBusy = 0;
+        if (ret != g_rumbleError) say("rumble: error 0x%02x", ret);
     }
     g_rumbleError = ret;
+}
+
+static void scan(void);
+
+static void scanLater(btstack_timer_source_t *t)
+{
+    (void)t;
+    scan();
 }
 
 static void createTimeout(btstack_timer_source_t *t)
@@ -478,12 +757,15 @@ static void tick(btstack_timer_source_t *t)
 {
     padSend();
     rumbleTick();
+    static int ticks;
+    if (g_alive > 0 && ++ticks % 32 == 0) say("alive %d", g_alive--);
     btstack_run_loop_set_timer(t, 16);
     btstack_run_loop_add_timer(t);
 }
 
 static void scan(void)
 {
+    say("scan (saved=%d)", g_saved.valid);
     g_connecting = 0;
     if (!g_working) return;
     g_state = g_saved.valid ? "Waiting for the saved controller (turn it on with the Xbox button)"
@@ -551,6 +833,44 @@ static void advert(uint8_t *packet)
     if (g_saved.valid && !g_connecting && !memcmp(addr, g_saved.addr, 6)) connectTo(f);
 }
 
+/* ---------- bateria del mando (servicio BLE 0x180F) ---------- */
+static int g_battery = -1, g_batteryWarned, g_batteryShown;
+static btstack_timer_source_t g_batteryTimer;
+
+static void batteryEvent(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
+{
+    (void)type;
+    (void)channel;
+    (void)size;
+    if (hci_event_packet_get_type(packet) != GATT_EVENT_CHARACTERISTIC_VALUE_QUERY_RESULT ||
+        gatt_event_characteristic_value_query_result_get_value_length(packet) < 1)
+        return;
+    int level = gatt_event_characteristic_value_query_result_get_value(packet)[0];
+    if (level > 100) return;
+    char text[96];
+    if (level != g_battery) say("battery %d %%", level);
+    g_battery = level;
+    if (level <= 15 && !g_batteryWarned) {
+        g_batteryWarned = g_batteryShown = 1;
+        snprintf(text, sizeof(text), TR("Bateria del mando baja: %d %%", "Controller battery low: %d %%"), level);
+        notify(text);
+    } else if (!g_batteryShown) {
+        g_batteryShown = 1;
+        snprintf(text, sizeof(text), TR("Bateria del mando: %d %%", "Controller battery: %d %%"), level);
+        notify(text);
+    }
+}
+
+static void batteryTimeout(btstack_timer_source_t *t)
+{
+    if (g_con == HCI_CON_HANDLE_INVALID) return;
+    /* si el cliente GATT esta ocupado, se reintenta enseguida */
+    uint8_t status = gatt_client_read_value_of_characteristics_by_uuid16(
+        batteryEvent, g_con, 0x0001, 0xffff, 0x2a19);
+    btstack_run_loop_set_timer(t, status ? 5000 : 60000);
+    btstack_run_loop_add_timer(t);
+}
+
 static void hidsHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size)
 {
     (void)type; (void)channel; (void)size;
@@ -565,13 +885,22 @@ static void hidsHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_
         g_saved.valid = 1;
         g_tlv->store_tag(&g_tlvContext, TAG_SAVED, (const uint8_t *)&g_saved, sizeof(g_saved));
         g_state = "CONNECTED";
-        notify("Controller connected. Choose your user on the PS4.");
+        notify(TR("Mando BT conectado", "BT controller connected"));
+        g_battery = -1;
+        g_batteryWarned = g_batteryShown = 0;
+        btstack_run_loop_remove_timer(&g_batteryTimer);
+        btstack_run_loop_set_timer(&g_batteryTimer, 4000);
+        btstack_run_loop_set_timer_handler(&g_batteryTimer, batteryTimeout);
+        btstack_run_loop_add_timer(&g_batteryTimer);
         btstack_run_loop_remove_timer(&g_padTimer);
         btstack_run_loop_set_timer(&g_padTimer, 500);
         btstack_run_loop_set_timer_handler(&g_padTimer, createTimeout);
         btstack_run_loop_add_timer(&g_padTimer);
         break;
     }
+    case GATTSERVICE_SUBEVENT_HID_REPORT_WRITTEN:
+        g_rumbleBusy = g_rumbleStuck = 0;
+        break;
     case GATTSERVICE_SUBEVENT_HID_REPORT: {
         const uint8_t *r = gattservice_subevent_hid_report_get_report(packet);
         int n = gattservice_subevent_hid_report_get_report_len(packet);
@@ -594,7 +923,7 @@ static void hciHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
         say("Bluetooth ready");
         g_working = 1;
         scan();
-        notify("Bluetooth ready. Open http://YOUR-PS4-IP:4265");
+        notify(TR("btxbox listo. Enciende el mando.", "btxbox ready. Turn the controller on."));
         break;
     case GAP_EVENT_ADVERTISING_REPORT:
         if (!g_connecting) advert(packet);
@@ -610,13 +939,30 @@ static void hciHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
         break;
     case HCI_EVENT_DISCONNECTION_COMPLETE:
         say("disconnected, reason 0x%02x", hci_event_disconnection_complete_get_reason(packet));
+        btstack_run_loop_remove_timer(&g_padTimer);
+        btstack_run_loop_remove_timer(&g_batteryTimer);
+        g_battery = -1;
+        if (g_reports || g_padReady) notify(TR("Mando BT desconectado", "BT controller disconnected"));
         g_con = HCI_CON_HANDLE_INVALID;
         g_report[0] = 0;
         g_reports = 0;
         memset(g_rumbleSent, 0, sizeof(g_rumbleSent));
+        g_rumbleBusy = g_rumbleStuck = 0;
         c4fPadDataNeutral(&g_data);
+        g_shareDown = g_motion = g_viewDown = 0;
+        g_viewClickUntil = 0;
         padSend();
-        scan();
+        /* quitarlo, para que la PS4 y el juego noten la desconexion */
+        if (g_padReady) {
+            c4fVirtualPadRemove(&g_pad);
+            g_padReady = 0;
+            g_padState = "disconnected";
+        }
+        /* reanudar la busqueda cuando BTstack haya terminado de limpiar */
+        btstack_run_loop_remove_timer(&g_scanTimer);
+        btstack_run_loop_set_timer(&g_scanTimer, 500);
+        btstack_run_loop_set_timer_handler(&g_scanTimer, scanLater);
+        btstack_run_loop_add_timer(&g_scanTimer);
         break;
     }
 }
@@ -669,6 +1015,14 @@ static const char PAGE[] =
 "<button onclick=\"v(0)\">Left trigger</button><button onclick=\"v(1)\">Right trigger</button><p id=gm></p>\n"
 "<p>Strength in games: <b id=gv></b><br><input type=range id=gr min=0 max=400 step=10 style='width:100%'\n"
 "oninput=\"gv.textContent=this.value+' %'\" onchange=\"fetch('/gain?g='+this.value)\"></p>\n"
+"<p>Controller battery: <b id=bat>-</b></p>\n"
+"<h3>Motion (the Xbox controller has no gyro)</h3>\n"
+"<p>Hold <b>Share</b> to turn motion on or off. While on: left stick tilts the controller, right stick aims, <b>RB</b> shakes it. A short tap is still PS4 Share. <b id=mo></b></p>\n"
+"<p>Pointer speed <input type=range id=am min=20 max=300 step=10\n"
+"oninput=\"av.textContent=this.value+' %'\" onchange=\"fetch('/aim?a='+this.value)\"> <b id=av></b></p>\n"
+"<h3>Touchpad</h3><p><b>View</b> touches and clicks it. Hold <b>View</b> and move the right stick to swipe.</p>\n"
+"<h3>PS4 notices</h3><select id=lg onchange=\"fetch('/lang?l='+this.value)\">\n"
+"<option value=0>Console language</option><option value=1>Español</option><option value=2>English</option></select>\n"
 "<h3>Pairing</h3><div id=l></div>\n"
 "<button onclick=\"fetch('/forget')\">Forget controller</button><button onclick=\"fetch('/stop')\">Stop program</button>\n"
 "<h3>Log</h3><pre id=g></pre><script>\n"
@@ -683,6 +1037,9 @@ static const char PAGE[] =
 "N.forEach((x,i)=>document.getElementById('b'+i).classList.toggle('on',!!(p.b&x[0])));\n"
 "dot(L,p.lx,p.ly);dot(R,p.rx,p.ry);v2.textContent=p.l2;w2.textContent=p.r2;t2.style.width=p.l2/2.55+'%';u2.style.width=p.r2/2.55+'%';\n"
 "if(document.activeElement!==gr){gr.value=j.gain;gv.textContent=j.gain+' %'}\n"
+"if(document.activeElement!==am){am.value=j.aim;av.textContent=j.aim+' %'}\n"
+"bat.textContent=j.battery<0?'-':j.battery+' %';\n"
+"mo.textContent=j.motion?'MOTION ON':'';if(document.activeElement!==lg)lg.value=j.lang;\n"
 "gm.textContent='The game is asking for: strong '+j.game[0]+', weak '+j.game[1];\n"
 "let h=j.devices.sort((a,b)=>b.hid-a.hid).map(d=>`<div class=${d.hid?'h':''}><button onclick=\"fetch('/pair?i=${d.i}')\">Pair</button> ${d.name||'(no name)'} ${d.addr} ${d.rssi} dBm</div>`).join('');\n"
 "if(h!=last){l.innerHTML=h;last=h}}catch(e){s.textContent='No connection to the PS4'}setTimeout(t,120)}t()</script>\n";
@@ -711,9 +1068,9 @@ static void status(int fd)
                       i ? "," : "", i, g_found[i].name, bd_addr_to_str(g_found[i].addr), g_found[i].hid, g_found[i].rssi);
     n += snprintf(out + n, sizeof(out) - n,
                   "],\"pad\":{\"b\":%u,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d,\"l2\":%d,\"r2\":%d},"
-                  "\"game\":[%d,%d],\"gain\":%d,\"log\":\"",
+                  "\"game\":[%d,%d],\"gain\":%d,\"lang\":%d,\"motion\":%d,\"aim\":%d,\"battery\":%d,\"log\":\"",
                   g_data.buttons, g_data.lx, g_data.ly, g_data.rx, g_data.ry, g_data.l2, g_data.r2,
-                  g_gameLarge, g_gameSmall, g_gain);
+                  g_gameLarge, g_gameSmall, g_gain, g_langChoice, g_motion, g_aimSpeed, g_battery);
     for (const char *p = g_tail; *p && n < (int)sizeof(out) - 8; p++) {
         if (*p == '\n') { out[n++] = '\\'; out[n++] = 'n'; }
         else if ((unsigned char)*p >= 32 && *p != '"' && *p != '\\') out[n++] = *p;
@@ -751,6 +1108,21 @@ static void webReady(btstack_data_source_t *ds, btstack_data_source_callback_typ
             if (g >= 0 && g <= 400) {
                 g_gain = g;
                 g_tlv->store_tag(&g_tlvContext, TAG_GAIN, (const uint8_t *)&g_gain, sizeof(g_gain));
+            }
+            reply(fd, "text/plain", "ok", 2);
+        } else if (!strncmp(req, "GET /aim?a=", 11)) {
+            int v = atoi(req + 11);
+            if (v >= 20 && v <= 300) {
+                g_aimSpeed = v;
+                g_tlv->store_tag(&g_tlvContext, TAG_AIM, (const uint8_t *)&g_aimSpeed, sizeof(g_aimSpeed));
+            }
+            reply(fd, "text/plain", "ok", 2);
+        } else if (!strncmp(req, "GET /lang?l=", 12)) {
+            int l = atoi(req + 12);
+            if (l >= 0 && l <= 2) {
+                g_langChoice = l;
+                g_tlv->store_tag(&g_tlvContext, TAG_LANG, (const uint8_t *)&g_langChoice, sizeof(g_langChoice));
+                notify(TR("Avisos en espa\u00f1ol", "Notices in English"));
             }
             reply(fd, "text/plain", "ok", 2);
         } else if (!strncmp(req, "GET /forget", 11)) {
@@ -792,6 +1164,22 @@ static int webStart(void)
     return fd;
 }
 
+static void run(void);
+
+/* Hilo propio: pila grande y otra aparte para anotar un desbordamiento. */
+static void *runThread(void *arg)
+{
+    static uint8_t altStack[64 * 1024];
+    stack_t ss;
+    (void)arg;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = (void *)altStack;
+    ss.ss_size = sizeof(altStack);
+    sigaltstack(&ss, NULL);
+    run();
+    return NULL;
+}
+
 static void run(void)
 {
     static btstack_data_source_t pipeSource;
@@ -808,6 +1196,7 @@ static void run(void)
     int web = webStart();
     if (web < 0) { notify("btxbox: port 4265 is busy"); return; }
 
+    hci_dump_init(&g_dump);
     hci_init(&g_transport, NULL);
     g_tlv = btstack_tlv_posix_init_instance(&g_tlvContext, DIR_PATH "/claves.tlv");
     btstack_tlv_set_instance(g_tlv, &g_tlvContext);
@@ -818,6 +1207,14 @@ static void run(void)
     if (g_tlv->get_tag(&g_tlvContext, TAG_GAIN, (uint8_t *)&gain, sizeof(gain)) == sizeof(gain) &&
         gain >= 0 && gain <= 400)
         g_gain = gain;
+    int aim;
+    if (g_tlv->get_tag(&g_tlvContext, TAG_AIM, (uint8_t *)&aim, sizeof(aim)) == sizeof(aim) &&
+        aim >= 20 && aim <= 300)
+        g_aimSpeed = aim;
+    int lang;
+    if (g_tlv->get_tag(&g_tlvContext, TAG_LANG, (uint8_t *)&lang, sizeof(lang)) == sizeof(lang) &&
+        lang >= 0 && lang <= 2)
+        g_langChoice = lang;
 
     l2cap_init();
     sm_init();
@@ -862,6 +1259,7 @@ int main(void)
         if (lock >= 0) close(lock);
         return 1;
     }
+    (void)rename(DIR_PATH "/btxbox.log", DIR_PATH "/btxbox.prev.log");
     g_log = open(DIR_PATH "/btxbox.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     say("btxbox: pid=%d firmware=0x%08x", pid, kernel_get_fw_version());
 
@@ -878,12 +1276,21 @@ int main(void)
             if (usbFind()) notify("btxbox: Bluetooth adapter not found");
             else {
                 sceUserServiceInitialize(NULL);
+                detectLanguage();
                 if (c4fMbusInit() || c4fPadInit()) {
                     g_padFailed = 1;
                     g_padState = "not available";
                     notify("btxbox: cannot use PS4 controllers");
                 }
-                run();
+                pthread_attr_t attr;
+                pthread_t thread;
+                crashHandlers(1);
+                pthread_attr_init(&attr);
+                pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+                if (pthread_create(&thread, &attr, runThread, NULL) == 0) pthread_join(thread, NULL);
+                else notify("btxbox: cannot start");
+                pthread_attr_destroy(&attr);
+                crashHandlers(0);
                 if (g_padReady) c4fVirtualPadRemove(&g_pad);
                 usbRelease(g_usb, 0);
                 usbClose(g_usb);

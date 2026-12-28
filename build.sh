@@ -32,6 +32,11 @@ if [ ! -f deps/btstack/src/hci.c ]; then
               '*/3rd-party/micro-ecc/*' '*/3rd-party/rijndael/*' '*/LICENSE'
 fi
 
+# arreglo de btxbox: sin esto el programa se cae al apagar el mando
+if ! grep -q btxbox deps/btstack/src/ble/att_dispatch.c; then
+    patch -d deps/btstack -p1 < patches/btstack-disconnect.patch
+fi
+
 SDK=$ROOT/deps/sdk/ps4-payload-sdk
 LIB=$SDK/target/lib
 S=$ROOT/deps/btstack
@@ -46,7 +51,8 @@ done
 "$LD" -m elf_x86_64 -r -o "$LIB/crt1.o" out/obj/crt/{crt,klog,kernel,rtld,patch,mdbg,nid}.o
 
 CFLAGS=(-target x86_64-scie-ps4 -fvisibility-nodllstorageclass=default -isysroot "$SDK"
-    -isystem "$SDK/target/include" -fno-stack-protector -fno-plt -femulated-tls -std=gnu11 -O2)
+    -isystem "$SDK/target/include" -fno-stack-protector -fno-plt -femulated-tls -std=gnu11 -O2
+    "-ffile-prefix-map=$ROOT/=")    # sin rutas de tu PC en el binario
 BTINC=(-Isrc -Ic4f -I"$S/src" -I"$S/src/ble" -I"$S/src/ble/gatt-service" -I"$S/platform/posix"
     -I"$S/3rd-party/micro-ecc" -I"$S/3rd-party/rijndael")
 LDEND=(-m elf_x86_64 -pie "-T$SDK/ldscripts/elf_x86_64.x" --eh-frame-hdr -z max-page-size=0x4000)
