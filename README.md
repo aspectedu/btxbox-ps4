@@ -1,60 +1,63 @@
-# btxbox: mando Xbox Series por Bluetooth en la PS4
+# btxbox: Xbox Series controller over Bluetooth on PS4
 
-Payload para PS4 con GoldHEN que conecta un mando Xbox Series X|S sin cables,
-usando un adaptador Bluetooth USB puesto en la consola. No necesita PC ni móvil
-mientras juegas.
+A GoldHEN payload that connects an Xbox Series X|S controller wirelessly, using a
+USB Bluetooth adapter plugged into the console. No PC or phone needed while you play.
 
-## Estado
+## Status
 
-| Función | Estado |
+| Feature | State |
 |---|---|
-| Emparejar, reconectar solo, botones, sticks y gatillos | Probado |
-| Vibración (mando y gatillos) y probador web | **Sin probar en consola** |
-| Modo reposo y arranque automático | Sin probar |
+| Pairing, auto-reconnect, buttons, sticks, analog triggers | Tested |
+| Rumble and web button tester | Tested |
+| Rumble strength slider | New in v0.2.0 |
+| Rest mode and auto-start | Not tested |
 
-Probado solo en **firmware 14.02** con un adaptador **CSR8510 A10** (`0a12:0001`).
+Tested only on **firmware 14.02** with a **CSR8510 A10** adapter (`0a12:0001`).
+Other adapters may or may not work; many Realtek and Broadcom ones need a firmware
+upload that is not implemented.
 
-## Instalación
+## Install
 
-1. Pon el adaptador Bluetooth en un USB de la PS4.
-2. Sube `btxbox.elf` (de [Releases](../../releases)) por FTP a `/data/payloads/`.
-3. Ejecútalo desde Payloader LaunchPad de GoldHEN, o añádelo al arranque en
+1. Plug the Bluetooth adapter into a PS4 USB port.
+2. Upload `btxbox.elf` (from [Releases](../../releases)) over FTP to `/data/payloads/`.
+3. Run it from GoldHEN's Payloader LaunchPad, or add it to auto-start in
    `/data/GoldHEN/payloads.ini`:
 
    ```ini
    [AutoRun]
    /user/data/payloads/btxbox.elf = 1
    ```
-4. Abre `http://IP-DE-TU-PS4:4265`, mantén pulsado el botón de emparejar del
-   mando y pulsa **Emparejar**.
-5. En la PS4 elige tu usuario en "¿Quién está usando este mando?".
+4. Open `http://YOUR-PS4-IP:4265`, hold the pairing button on the controller and
+   click **Pair**.
+5. On the PS4, choose your user on "Who is using this controller?".
 
-Las siguientes veces basta con encender el mando.
+After that, just turn the controller on.
 
-## Botones
+## Buttons
 
 | Xbox | PS4 |
 |---|---|
-| A, B, X, Y | Cruz, Círculo, Cuadrado, Triángulo |
+| A, B, X, Y | Cross, Circle, Square, Triangle |
 | LB, RB, LT, RT | L1, R1, L2, R2 |
 | Xbox | PS |
-| Menú | Options |
-| Ver | Clic del panel táctil |
-| Compartir | Share |
+| Menu | Options |
+| View | Touchpad click |
+| Share | Share |
 
-## Avisos
+## Notes
 
-- La web **no tiene contraseña**: cualquiera en tu red puede usarla.
-- El registro queda en `/data/btxbox/btxbox.log`.
-- Es software experimental; úsalo bajo tu responsabilidad.
-- Lee [THIRD_PARTY.md](THIRD_PARTY.md): uso no comercial.
+- The web page has **no password**: anyone on your network can use it.
+- The log is saved to `/data/btxbox/btxbox.log`.
+- Experimental software; use at your own risk.
+- Non-commercial use only, see [THIRD_PARTY.md](THIRD_PARTY.md) (in Spanish).
+- Built with AI help (Claude).
 
-## Compilar
+## Build
 
-Hace falta LLVM 18 (`clang` y `ld.lld`), `curl` y `unzip`.
+You need LLVM 18 (`clang` and `ld.lld`), `curl` and `unzip`.
 
 ```sh
-LLVM_BIN=/ruta/a/llvm/bin ./build.sh
+LLVM_BIN=/path/to/llvm/bin ./build.sh
 ```
 
-`tools/btprueba.c` comprueba si la PS4 puede manejar tu adaptador antes de nada.
+`tools/btprueba.c` checks whether the PS4 can drive your adapter.

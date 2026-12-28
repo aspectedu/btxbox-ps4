@@ -63,7 +63,7 @@ static void notify(const char *text)
     memset(&req, 0, sizeof(req));
     snprintf(req.message, sizeof(req.message), "%s", text);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
-    say("aviso: %s", text);
+    say("notice: %s", text);
 }
 
 /* vda.c escribe su registro con esta funcion. */
@@ -81,7 +81,7 @@ void c4fLog(const char *fmt, ...)
 /* ---------- mando virtual de la PS4 ---------- */
 static C4fVirtualPad g_pad;
 static ScePadData g_data;
-static const char *g_padState = "sin crear";
+static const char *g_padState = "not created";
 static int g_padReady, g_padFailed, g_insertError;
 
 static uint64_t nowMs(void)
@@ -128,8 +128,8 @@ static void padCreate(void)
     if (g_padReady || g_padFailed) return;
     int fd = c4fKlogOpenDevice();
     if (fd < 0) {
-        g_padState = "no puedo leer el registro del sistema (cierra visores klog)";
-        notify("btxbox: el registro del sistema esta ocupado");
+        g_padState = "cannot read the system log (close any klog viewer)";
+        notify("btxbox: the system log is busy");
         return;
     }
     klogWait(fd, NULL, 3000);
@@ -138,13 +138,13 @@ static void padCreate(void)
     close(fd);
     if (!id) {
         g_padFailed = 1;
-        g_padState = "la PS4 no ha creado el mando; reinicia";
-        notify("btxbox: no se pudo crear el mando virtual");
+        g_padState = "the PS4 did not create the controller; restart it";
+        notify("btxbox: could not create the virtual controller");
         return;
     }
     c4fVirtualPadAdopt(&g_pad, C4F_USER_ID_INVALID, C4F_VDA_USER_SELECT, id);
     g_padReady = 1;
-    g_padState = "creado";
+    g_padState = "created";
 }
 
 static void padSend(void)
@@ -225,7 +225,7 @@ static int usbLoad(void)
 {
     void *lib = dlopen("/system/common/lib/libSceUsbd.sprx", 2 | 0x100);
     if (!lib) return -1;
-#define SYM(var, name) do { *(void **)&var = dlsym(lib, name); if (!var) { say("falta %s", name); return -1; } } while (0)
+#define SYM(var, name) do { *(void **)&var = dlsym(lib, name); if (!var) { say("missing %s", name); return -1; } } while (0)
     SYM(usbInit, "sceUsbdInit");
     SYM(usbExit, "sceUsbdExit");
     SYM(usbList, "sceUsbdGetDeviceList");
@@ -250,7 +250,7 @@ static int usbFind(void)
         if (usbDesc(list[i], &d) != 0) continue;
         if ((d.bDeviceClass == 0xe0 && d.bDeviceSubClass == 1 && d.bDeviceProtocol == 1) ||
             (d.idVendor == 0x0a12 && d.idProduct == 0x0001)) {
-            say("adaptador %04x:%04x", d.idVendor, d.idProduct);
+            say("adapter %04x:%04x", d.idVendor, d.idProduct);
             if (usbOpen(list[i], &g_usb) != 0) g_usb = NULL;
         }
     }
@@ -304,7 +304,7 @@ static void *reader(void *arg)
             errors = 0;
         } else {
             if (++errors > 50) {
-                say("lectura USB %s falla: 0x%08x", acl ? "ACL" : "eventos", (uint32_t)ret);
+                say("USB %s read failed: 0x%08x", acl ? "ACL" : "event", (uint32_t)ret);
                 break;
             }
             usleep(20000);
@@ -369,7 +369,7 @@ static int tSend(uint8_t type, uint8_t *packet, int size)
         ret = usbControl(g_usb, 0x20, 0, 0, 0, packet, size, 1000);
     else if (type == HCI_ACL_DATA_PACKET)
         ret = usbBulk(g_usb, 0x02, packet, size, &sent, 1000);
-    if (ret < 0) say("envio USB tipo %d falla: %d", type, ret);
+    if (ret < 0) say("USB send type %d failed: %d", type, ret);
     return ret < 0 ? -1 : 0;
 }
 
@@ -390,7 +390,7 @@ typedef struct {
 #define MAX_FOUND 24
 static Found g_found[MAX_FOUND];
 static int g_nFound;
-static const char *g_state = "Arrancando...";
+static const char *g_state = "Starting...";
 static hci_con_handle_t g_con = HCI_CON_HANDLE_INVALID;
 static uint16_t g_hids;
 static uint8_t g_descriptors[1024];
@@ -412,6 +412,17 @@ static btstack_timer_source_t g_connTimer, g_exitTimer, g_padTimer, g_tickTimer;
 static uint8_t g_rumble[4], g_rumbleSent[4];    /* LT, RT, fuerte, suave */
 static uint64_t g_rumbleSentAt, g_testUntil, g_feedbackAt;
 static int g_test = -1, g_rumbleError, g_gameLarge, g_gameSmall;
+static int g_gain = 220;    /* % que se aplica a lo que pide el juego; se ajusta en la web */
+#define TAG_GAIN 0x58424f47u
+
+/* 0..255 del juego a 0..100 del mando. Los motores apenas se notan por debajo
+ * de ~15, asi que con refuerzo se parte de ahi. */
+static uint8_t boost(int game)
+{
+    if (!game || !g_gain) return 0;
+    int v = game * g_gain / 255 + (g_gain > 100 ? 15 : 0);
+    return v > 100 ? 100 : v;
+}
 
 static void rumbleTick(void)
 {
@@ -429,15 +440,15 @@ static void rumbleTick(void)
 
     memset(g_rumble, 0, sizeof(g_rumble));
     if (g_test >= 0 && now < g_testUntil) {
-        g_rumble[g_test] = 70;
+        g_rumble[g_test] = 100;
     } else {
         g_test = -1;
-        g_rumble[2] = g_gameLarge * 100 / 255;
-        g_rumble[3] = g_gameSmall * 100 / 255;
+        g_rumble[2] = boost(g_gameLarge);
+        g_rumble[3] = boost(g_gameSmall);
         /* los gatillos vibran con el juego mientras los tienes apretados */
         uint8_t strength = g_rumble[2] > g_rumble[3] ? g_rumble[2] : g_rumble[3];
-        if (g_data.l2 > 20) g_rumble[0] = strength / 2;
-        if (g_data.r2 > 20) g_rumble[1] = strength / 2;
+        if (g_data.l2 > 20) g_rumble[0] = strength;
+        if (g_data.r2 > 20) g_rumble[1] = strength;
     }
 
     int on = g_rumble[0] | g_rumble[1] | g_rumble[2] | g_rumble[3];
@@ -451,7 +462,7 @@ static void rumbleTick(void)
         memcpy(g_rumbleSent, g_rumble, 4);
         g_rumbleSentAt = now;
     } else if (ret != g_rumbleError) {
-        say("vibracion: error 0x%02x", ret);
+        say("rumble: error 0x%02x", ret);
     }
     g_rumbleError = ret;
 }
@@ -475,8 +486,8 @@ static void scan(void)
 {
     g_connecting = 0;
     if (!g_working) return;
-    g_state = g_saved.valid ? "Esperando al mando guardado (enciendelo con el boton Xbox)"
-                            : "Buscando (manten pulsado el boton de emparejar del mando)";
+    g_state = g_saved.valid ? "Waiting for the saved controller (turn it on with the Xbox button)"
+                            : "Searching (hold the pairing button on the controller)";
     gap_set_scan_parameters(1, 48, 48);
     gap_start_scan();
 }
@@ -484,7 +495,7 @@ static void scan(void)
 static void connTimeout(btstack_timer_source_t *t)
 {
     (void)t;
-    say("conexion sin respuesta");
+    say("connection timed out");
     gap_connect_cancel();
     scan();
 }
@@ -493,9 +504,9 @@ static void connectTo(const Found *f)
 {
     g_target = *f;
     g_connecting = 1;
-    g_state = "Conectando...";
+    g_state = "Connecting...";
     gap_stop_scan();
-    say("conectando con %s (%s)", bd_addr_to_str(g_target.addr), g_target.name);
+    say("connecting to %s (%s)", bd_addr_to_str(g_target.addr), g_target.name);
     btstack_run_loop_set_timer(&g_connTimer, 10000);
     btstack_run_loop_set_timer_handler(&g_connTimer, connTimeout);
     btstack_run_loop_add_timer(&g_connTimer);
@@ -547,14 +558,14 @@ static void hidsHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_
     switch (hci_event_gattservice_meta_get_subevent_code(packet)) {
     case GATTSERVICE_SUBEVENT_HID_SERVICE_CONNECTED: {
         uint8_t status = gattservice_subevent_hid_service_connected_get_status(packet);
-        say("servicio HID: estado 0x%02x", status);
-        if (status != ERROR_CODE_SUCCESS) { g_state = "Fallo al abrir el mando"; gap_disconnect(g_con); break; }
+        say("HID service: status 0x%02x", status);
+        if (status != ERROR_CODE_SUCCESS) { g_state = "Could not open the controller"; gap_disconnect(g_con); break; }
         memcpy(g_saved.addr, g_target.addr, 6);
         g_saved.type = g_target.type;
         g_saved.valid = 1;
         g_tlv->store_tag(&g_tlvContext, TAG_SAVED, (const uint8_t *)&g_saved, sizeof(g_saved));
-        g_state = "CONECTADO";
-        notify("Mando conectado. Elige tu usuario en la PS4.");
+        g_state = "CONNECTED";
+        notify("Controller connected. Choose your user on the PS4.");
         btstack_run_loop_remove_timer(&g_padTimer);
         btstack_run_loop_set_timer(&g_padTimer, 500);
         btstack_run_loop_set_timer_handler(&g_padTimer, createTimeout);
@@ -566,7 +577,7 @@ static void hidsHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_
         int n = gattservice_subevent_hid_report_get_report_len(packet);
         char *p = g_report;
         for (int i = 0; i < n && p < g_report + sizeof(g_report) - 4; i++) p += sprintf(p, "%02x ", r[i]);
-        if (g_reports++ < 5) say("informe: %s", g_report);
+        if (g_reports++ < 5) say("report: %s", g_report);
         padFromXbox(r, n);
         break;
     }
@@ -580,10 +591,10 @@ static void hciHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
     switch (hci_event_packet_get_type(packet)) {
     case BTSTACK_EVENT_STATE:
         if (btstack_event_state_get_state(packet) != HCI_STATE_WORKING) break;
-        say("Bluetooth listo");
+        say("Bluetooth ready");
         g_working = 1;
         scan();
-        notify("Bluetooth listo. Abre en el PC http://IP-de-tu-PS4:4265");
+        notify("Bluetooth ready. Open http://YOUR-PS4-IP:4265");
         break;
     case GAP_EVENT_ADVERTISING_REPORT:
         if (!g_connecting) advert(packet);
@@ -593,12 +604,12 @@ static void hciHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t
         btstack_run_loop_remove_timer(&g_connTimer);
         if (gap_subevent_le_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS) { scan(); break; }
         g_con = gap_subevent_le_connection_complete_get_connection_handle(packet);
-        g_state = "Emparejando...";
-        say("conectado, pidiendo emparejamiento");
+        g_state = "Pairing...";
+        say("connected, requesting pairing");
         sm_request_pairing(g_con);
         break;
     case HCI_EVENT_DISCONNECTION_COMPLETE:
-        say("desconectado, motivo 0x%02x", hci_event_disconnection_complete_get_reason(packet));
+        say("disconnected, reason 0x%02x", hci_event_disconnection_complete_get_reason(packet));
         g_con = HCI_CON_HANDLE_INVALID;
         g_report[0] = 0;
         g_reports = 0;
@@ -620,19 +631,19 @@ static void smHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t 
         sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
         break;
     case SM_EVENT_PAIRING_COMPLETE:
-        say("emparejamiento: estado 0x%02x motivo 0x%02x",
+        say("pairing: status 0x%02x reason 0x%02x",
             sm_event_pairing_complete_get_status(packet), sm_event_pairing_complete_get_reason(packet));
         if (sm_event_pairing_complete_get_status(packet) == ERROR_CODE_SUCCESS) ready = 1;
         else gap_disconnect(g_con);
         break;
     case SM_EVENT_REENCRYPTION_COMPLETE:
-        say("reconexion cifrada: estado 0x%02x", sm_event_reencryption_complete_get_status(packet));
+        say("encrypted reconnect: status 0x%02x", sm_event_reencryption_complete_get_status(packet));
         if (sm_event_reencryption_complete_get_status(packet) == ERROR_CODE_SUCCESS) ready = 1;
         else gap_disconnect(g_con);
         break;
     }
     if (ready) {
-        g_state = "Abriendo el mando...";
+        g_state = "Opening the controller...";
         uint8_t ret = hids_host_connect(g_con, hidsHandler, HID_PROTOCOL_MODE_REPORT, &g_hids);
         say("hids_host_connect = 0x%02x", ret);
     }
@@ -641,7 +652,7 @@ static void smHandler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t 
 /* ---------- web ---------- */
 static const char PAGE[] =
 "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>\n"
-"<title>Mando Bluetooth PS4</title><style>\n"
+"<title>PS4 Bluetooth Controller</title><style>\n"
 "body{font:16px sans-serif;background:#111;color:#eee;max-width:720px;margin:auto;padding:12px}\n"
 "button{padding:8px 14px;margin:3px}pre{background:#222;padding:8px;white-space:pre-wrap;word-break:break-all}\n"
 ".h{color:#6f6}.g{display:flex;flex-wrap:wrap;gap:6px}\n"
@@ -650,18 +661,20 @@ static const char PAGE[] =
 ".dot{width:16px;height:16px;border-radius:50%;background:#2a7;position:absolute}\n"
 ".tr{width:200px;height:14px;border:1px solid #555}.tr div{height:100%;background:#2a7;width:0}\n"
 "</style>\n"
-"<h2>Mando Bluetooth en la PS4</h2><p id=s></p>\n"
-"<h3>Probador</h3><div class=g id=bt></div>\n"
+"<h2>Bluetooth controller on PS4</h2><p id=s></p>\n"
+"<h3>Tester</h3><div class=g id=bt></div>\n"
 "<div class=g style='margin-top:10px'><div class=st><div class=dot id=L></div></div><div class=st><div class=dot id=R></div></div>\n"
 "<div>L2 <span id=v2></span><div class=tr><div id=t2></div></div>R2 <span id=w2></span><div class=tr><div id=u2></div></div></div></div>\n"
-"<h3>Vibración</h3><button onclick=\"v(2)\">Motor fuerte</button><button onclick=\"v(3)\">Motor suave</button>\n"
-"<button onclick=\"v(0)\">Gatillo izquierdo</button><button onclick=\"v(1)\">Gatillo derecho</button><p id=gm></p>\n"
-"<h3>Emparejar</h3><div id=l></div>\n"
-"<button onclick=\"fetch('/forget')\">Olvidar mando</button><button onclick=\"fetch('/stop')\">Parar programa</button>\n"
-"<h3>Registro</h3><pre id=g></pre><script>\n"
-"const N=[[16384,'A / Cruz'],[8192,'B / Círculo'],[32768,'X / Cuadrado'],[4096,'Y / Triángulo'],[1024,'LB / L1'],[2048,'RB / R1'],\n"
-"[256,'LT / L2'],[512,'RT / R2'],[2,'L3'],[4,'R3'],[16,'Arriba'],[64,'Abajo'],[128,'Izquierda'],[32,'Derecha'],\n"
-"[8,'Menú / Options'],[1048576,'Ver / Panel'],[1,'Compartir'],[65536,'Xbox / PS']];\n"
+"<h3>Rumble</h3><button onclick=\"v(2)\">Strong motor</button><button onclick=\"v(3)\">Weak motor</button>\n"
+"<button onclick=\"v(0)\">Left trigger</button><button onclick=\"v(1)\">Right trigger</button><p id=gm></p>\n"
+"<p>Strength in games: <b id=gv></b><br><input type=range id=gr min=0 max=400 step=10 style='width:100%'\n"
+"oninput=\"gv.textContent=this.value+' %'\" onchange=\"fetch('/gain?g='+this.value)\"></p>\n"
+"<h3>Pairing</h3><div id=l></div>\n"
+"<button onclick=\"fetch('/forget')\">Forget controller</button><button onclick=\"fetch('/stop')\">Stop program</button>\n"
+"<h3>Log</h3><pre id=g></pre><script>\n"
+"const N=[[16384,'A / Cross'],[8192,'B / Circle'],[32768,'X / Square'],[4096,'Y / Triangle'],[1024,'LB / L1'],[2048,'RB / R1'],\n"
+"[256,'LT / L2'],[512,'RT / R2'],[2,'L3'],[4,'R3'],[16,'Up'],[64,'Down'],[128,'Left'],[32,'Right'],\n"
+"[8,'Menu / Options'],[1048576,'View / Touchpad'],[1,'Share'],[65536,'Xbox / PS']];\n"
 "bt.innerHTML=N.map((x,i)=>`<div class=b id=b${i}>${x[1]}</div>`).join('');\n"
 "const v=m=>fetch('/rumble?m='+m);\n"
 "function dot(e,x,y){e.style.left=x/255*104+'px';e.style.top=y/255*104+'px'}\n"
@@ -669,9 +682,10 @@ static const char PAGE[] =
 "s.textContent=j.state;g.textContent=j.log;\n"
 "N.forEach((x,i)=>document.getElementById('b'+i).classList.toggle('on',!!(p.b&x[0])));\n"
 "dot(L,p.lx,p.ly);dot(R,p.rx,p.ry);v2.textContent=p.l2;w2.textContent=p.r2;t2.style.width=p.l2/2.55+'%';u2.style.width=p.r2/2.55+'%';\n"
-"gm.textContent='El juego pide ahora: fuerte '+j.game[0]+', suave '+j.game[1];\n"
-"let h=j.devices.sort((a,b)=>b.hid-a.hid).map(d=>`<div class=${d.hid?'h':''}><button onclick=\"fetch('/pair?i=${d.i}')\">Emparejar</button> ${d.name||'(sin nombre)'} ${d.addr} ${d.rssi} dBm</div>`).join('');\n"
-"if(h!=last){l.innerHTML=h;last=h}}catch(e){s.textContent='Sin conexión con la PS4'}setTimeout(t,120)}t()</script>\n";
+"if(document.activeElement!==gr){gr.value=j.gain;gv.textContent=j.gain+' %'}\n"
+"gm.textContent='The game is asking for: strong '+j.game[0]+', weak '+j.game[1];\n"
+"let h=j.devices.sort((a,b)=>b.hid-a.hid).map(d=>`<div class=${d.hid?'h':''}><button onclick=\"fetch('/pair?i=${d.i}')\">Pair</button> ${d.name||'(no name)'} ${d.addr} ${d.rssi} dBm</div>`).join('');\n"
+"if(h!=last){l.innerHTML=h;last=h}}catch(e){s.textContent='No connection to the PS4'}setTimeout(t,120)}t()</script>\n";
 
 static void quit(btstack_timer_source_t *t)
 {
@@ -690,16 +704,16 @@ static void reply(int fd, const char *type, const char *body, size_t len)
 static void status(int fd)
 {
     static char out[16384];
-    int n = snprintf(out, sizeof(out), "{\"state\":\"%s. Mando virtual: %s\",\"report\":\"%s\",\"count\":%u,\"devices\":[",
+    int n = snprintf(out, sizeof(out), "{\"state\":\"%s. Virtual controller: %s\",\"report\":\"%s\",\"count\":%u,\"devices\":[",
                      g_state, g_padState, g_report, g_reports);
     for (int i = 0; i < g_nFound; i++)
         n += snprintf(out + n, sizeof(out) - n, "%s{\"i\":%d,\"name\":\"%s\",\"addr\":\"%s\",\"hid\":%d,\"rssi\":%d}",
                       i ? "," : "", i, g_found[i].name, bd_addr_to_str(g_found[i].addr), g_found[i].hid, g_found[i].rssi);
     n += snprintf(out + n, sizeof(out) - n,
                   "],\"pad\":{\"b\":%u,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d,\"l2\":%d,\"r2\":%d},"
-                  "\"game\":[%d,%d],\"log\":\"",
+                  "\"game\":[%d,%d],\"gain\":%d,\"log\":\"",
                   g_data.buttons, g_data.lx, g_data.ly, g_data.rx, g_data.ry, g_data.l2, g_data.r2,
-                  g_gameLarge, g_gameSmall);
+                  g_gameLarge, g_gameSmall, g_gain);
     for (const char *p = g_tail; *p && n < (int)sizeof(out) - 8; p++) {
         if (*p == '\n') { out[n++] = '\\'; out[n++] = 'n'; }
         else if ((unsigned char)*p >= 32 && *p != '"' && *p != '\\') out[n++] = *p;
@@ -732,6 +746,13 @@ static void webReady(btstack_data_source_t *ds, btstack_data_source_callback_typ
             int m = atoi(req + 14);
             if (m >= 0 && m < 4) { g_test = m; g_testUntil = nowMs() + 700; }
             reply(fd, "text/plain", "ok", 2);
+        } else if (!strncmp(req, "GET /gain?g=", 12)) {
+            int g = atoi(req + 12);
+            if (g >= 0 && g <= 400) {
+                g_gain = g;
+                g_tlv->store_tag(&g_tlvContext, TAG_GAIN, (const uint8_t *)&g_gain, sizeof(g_gain));
+            }
+            reply(fd, "text/plain", "ok", 2);
         } else if (!strncmp(req, "GET /forget", 11)) {
             if (g_saved.valid) gap_delete_bonding(g_saved.type, g_saved.addr);
             g_saved.valid = 0;
@@ -739,7 +760,7 @@ static void webReady(btstack_data_source_t *ds, btstack_data_source_callback_typ
             if (g_con != HCI_CON_HANDLE_INVALID) gap_disconnect(g_con);
             reply(fd, "text/plain", "ok", 2);
         } else if (!strncmp(req, "GET /stop", 9)) {
-            g_state = "Programa parado";
+            g_state = "Program stopped";
             reply(fd, "text/plain", "ok", 2);
             hci_power_control(HCI_POWER_OFF);
             btstack_run_loop_set_timer(&g_exitTimer, 1500);
@@ -778,14 +799,14 @@ static void run(void)
     btstack_memory_init();
     btstack_run_loop_init(btstack_run_loop_posix_get_instance());
 
-    if (pipe(g_pipe)) { notify("btxbox: no puedo crear la tuberia"); return; }
+    if (pipe(g_pipe)) { notify("btxbox: cannot create the pipe"); return; }
     btstack_run_loop_set_data_source_fd(&pipeSource, g_pipe[0]);
     btstack_run_loop_set_data_source_handler(&pipeSource, pipeReady);
     btstack_run_loop_enable_data_source_callbacks(&pipeSource, DATA_SOURCE_CALLBACK_READ);
     btstack_run_loop_add_data_source(&pipeSource);
 
     int web = webStart();
-    if (web < 0) { notify("btxbox: el puerto 4265 esta ocupado"); return; }
+    if (web < 0) { notify("btxbox: port 4265 is busy"); return; }
 
     hci_init(&g_transport, NULL);
     g_tlv = btstack_tlv_posix_init_instance(&g_tlvContext, DIR_PATH "/claves.tlv");
@@ -793,6 +814,10 @@ static void run(void)
     le_device_db_tlv_configure(g_tlv, &g_tlvContext);
     if (g_tlv->get_tag(&g_tlvContext, TAG_SAVED, (uint8_t *)&g_saved, sizeof(g_saved)) != sizeof(g_saved))
         g_saved.valid = 0;
+    int gain;
+    if (g_tlv->get_tag(&g_tlvContext, TAG_GAIN, (uint8_t *)&gain, sizeof(gain)) == sizeof(gain) &&
+        gain >= 0 && gain <= 400)
+        g_gain = gain;
 
     l2cap_init();
     sm_init();
@@ -819,7 +844,7 @@ static void run(void)
     hci_power_control(HCI_POWER_ON);
     btstack_run_loop_execute();
 
-    say("parando");
+    say("stopping");
     tClose();
     close(web);
 }
@@ -833,7 +858,7 @@ int main(void)
     (void)mkdir(DIR_PATH, 0777);
     int lock = open(DIR_PATH "/lock", O_WRONLY | O_CREAT, 0666);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
-        notify("btxbox ya esta funcionando (puerto 4265)");
+        notify("btxbox is already running (port 4265)");
         if (lock >= 0) close(lock);
         return 1;
     }
@@ -842,21 +867,21 @@ int main(void)
 
     oldAuth = kernel_get_ucred_authid(pid);
     if (!oldAuth || kernel_get_ucred_caps(pid, oldCaps) != 0) {
-        notify("btxbox: no puedo leer los permisos; no toco nada");
+        notify("btxbox: cannot read permissions; nothing changed");
     } else {
         memset(allCaps, 0xff, sizeof(allCaps));
         kernel_set_ucred_authid(pid, 0x3800000000010003L);
         kernel_set_ucred_caps(pid, allCaps);
         if (usbLoad() || usbInit()) {
-            notify("btxbox: no puedo usar el USB");
+            notify("btxbox: cannot use USB");
         } else {
-            if (usbFind()) notify("btxbox: no encuentro el adaptador Bluetooth");
+            if (usbFind()) notify("btxbox: Bluetooth adapter not found");
             else {
                 sceUserServiceInitialize(NULL);
                 if (c4fMbusInit() || c4fPadInit()) {
                     g_padFailed = 1;
-                    g_padState = "no disponible";
-                    notify("btxbox: no puedo usar los mandos de la PS4");
+                    g_padState = "not available";
+                    notify("btxbox: cannot use PS4 controllers");
                 }
                 run();
                 if (g_padReady) c4fVirtualPadRemove(&g_pad);
@@ -868,7 +893,7 @@ int main(void)
         kernel_set_ucred_authid(pid, oldAuth);
         kernel_set_ucred_caps(pid, oldCaps);
     }
-    say("fin");
+    say("end");
     if (g_log >= 0) close(g_log);
     close(lock);
     return 0;
